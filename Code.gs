@@ -22,8 +22,36 @@ function isSeasonLocked_() {
   return nowLocal >= SEASON_LOCK_AFTER;
 }
 
+function normalizeEmail_(email) {
+  return String(email || '').trim().toLowerCase();
+}
+
+function getActiveUserEmail() {
+  try {
+    return normalizeEmail_(Session.getActiveUser().getEmail());
+  } catch (err) {
+    return '';
+  }
+}
+
+function toIsoDate_(val) {
+  if (val instanceof Date) return val.toISOString();
+  return String(val || '');
+}
+
+function toTimeMs_(val) {
+  if (val instanceof Date) return val.getTime();
+  var t = Date.parse(String(val || ''));
+  return isNaN(t) ? 0 : t;
+}
+
 function doGet(e) {
   var action = e && e.parameter && e.parameter.action;
+  if (action === 'userEmail') {
+    return ContentService
+      .createTextOutput(JSON.stringify({ ok: true, email: getActiveUserEmail() }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
   if (action === 'leaderboard') {
     var rows = getLeaderboard();
     return ContentService
@@ -95,10 +123,13 @@ function ensureSheets_() {
       'Best Catch',
       'Best Weight (lbs)',
       'Best Rarity',
-      'Played At'
+      'Played At',
+      'Email'
     ]);
-    lb.getRange(1, 1, 1, 9).setFontWeight('bold').setBackground('#EFE9DC');
+    lb.getRange(1, 1, 1, 10).setFontWeight('bold').setBackground('#EFE9DC');
     lb.setFrozenRows(1);
+  } else if (lb.getLastColumn() < 10) {
+    lb.getRange(1, 10).setValue('Email').setFontWeight('bold').setBackground('#EFE9DC');
   }
 
   var rb = ss.getSheetByName(SHEET_ROWBOAT);
@@ -109,10 +140,13 @@ function ensureSheets_() {
       'Player Name',
       'Score',
       'Crossings',
-      'Played At'
+      'Played At',
+      'Email'
     ]);
-    rb.getRange(1, 1, 1, 5).setFontWeight('bold').setBackground('#EFE9DC');
+    rb.getRange(1, 1, 1, 6).setFontWeight('bold').setBackground('#EFE9DC');
     rb.setFrozenRows(1);
+  } else if (rb.getLastColumn() < 6) {
+    rb.getRange(1, 6).setValue('Email').setFontWeight('bold').setBackground('#EFE9DC');
   }
 
   var log = ss.getSheetByName(SHEET_CATCH_LOG);
@@ -125,18 +159,16 @@ function ensureSheets_() {
       'Rarity',
       'Weight (lbs)',
       'Points',
-      'Lure Used'
+      'Lure Used',
+      'Email'
     ]);
-    log.getRange(1, 1, 1, 7).setFontWeight('bold').setBackground('#EFE9DC');
+    log.getRange(1, 1, 1, 8).setFontWeight('bold').setBackground('#EFE9DC');
     log.setFrozenRows(1);
+  } else if (log.getLastColumn() < 8) {
+    log.getRange(1, 8).setValue('Email').setFontWeight('bold').setBackground('#EFE9DC');
   }
 
   return { lb: lb, rb: rb, log: log };
-}
-
-function toIsoDate_(val) {
-  if (val instanceof Date) return val.toISOString();
-  return String(val || '');
 }
 
 function submitScore(entry) {
@@ -149,6 +181,7 @@ function submitScore(entry) {
   try {
     var sheets = ensureSheets_();
     var playerName = String(entry.playerName || 'Desk Angler').slice(0, 40);
+    var userEmail = normalizeEmail_(getActiveUserEmail() || entry.email || '');
 
     sheets.lb.appendRow([
       String(entry.id || Utilities.getUuid()),
@@ -159,7 +192,8 @@ function submitScore(entry) {
       String(entry.bestCatchName || 'None'),
       Number(entry.bestCatchWeightLbs || 0),
       String(entry.bestRarity || 'Common'),
-      String(entry.playedAt || new Date().toISOString())
+      String(entry.playedAt || new Date().toISOString()),
+      userEmail
     ]);
 
     if (entry.catches && entry.catches.length) {
@@ -173,12 +207,13 @@ function submitScore(entry) {
           String(c.rarity || 'Common'),
           Number(c.weightLbs || 0),
           Number(c.points || 0),
-          String(c.lureUsed || '')
+          String(c.lureUsed || ''),
+          userEmail
         ]);
       }
       if (rows.length > 0) {
         var startRow = sheets.log.getLastRow() + 1;
-        sheets.log.getRange(startRow, 1, rows.length, 7).setValues(rows);
+        sheets.log.getRange(startRow, 1, rows.length, 8).setValues(rows);
       }
     }
 
@@ -197,12 +232,14 @@ function submitRowboatScore(entry) {
   lock.waitLock(8000);
   try {
     var sheets = ensureSheets_();
+    var userEmail = normalizeEmail_(getActiveUserEmail() || entry.email || '');
     sheets.rb.appendRow([
       String(entry.id || Utilities.getUuid()),
       String(entry.playerName || 'Desk Angler').slice(0, 40),
       Number(entry.score || 0),
       Number(entry.crossings || 0),
-      String(entry.playedAt || new Date().toISOString())
+      String(entry.playedAt || new Date().toISOString()),
+      userEmail
     ]);
     return getRowboatLeaderboard();
   } finally {
@@ -210,54 +247,130 @@ function submitRowboatScore(entry) {
   }
 }
 
+/**
+ * Groups runs by normalized email address (keeping each person's single highest
+ * Personal Best run) and strips email addresses before returning display rows.
+ */
 function getLeaderboard() {
   var sheets = ensureSheets_();
   var lb = sheets.lb;
   var lastRow = lb.getLastRow();
   if (lastRow < 2) return [];
 
-  var values = lb.getRange(2, 1, lastRow - 1, 9).getValues();
-  var entries = values
-    .filter(function (row) { return row[1]; })
-    .map(function (row) {
-      return {
-        id: String(row[0]),
-        playerName: String(row[1]),
-        score: Number(row[2]) || 0,
-        fishCount: Number(row[3]) || 0,
-        totalWeightLbs: Number(row[4]) || 0,
-        bestCatchName: String(row[5]),
-        bestCatchWeightLbs: Number(row[6]) || 0,
-        bestRarity: String(row[7] || 'Common'),
-        playedAt: toIsoDate_(row[8]),
-        source: 'sheet'
-      };
-    });
+  var values = lb.getRange(2, 1, lastRow - 1, 10).getValues();
+  var bestByKey = {};
 
-  entries.sort(function (a, b) { return b.score - a.score; });
-  return entries.slice(0, 25);
+  for (var i = 0; i < values.length; i++) {
+    var row = values[i];
+    if (!row[1]) continue;
+
+    var playerName = String(row[1]).trim();
+    var normEmail = normalizeEmail_(row[9]);
+    var groupKey = normEmail
+      ? 'e:' + normEmail
+      : 'n:' + (playerName.toLowerCase() || String(row[0] || i));
+
+    var score = Number(row[2]) || 0;
+    var timeMs = toTimeMs_(row[8]);
+    var candidate = {
+      id: String(row[0]),
+      playerName: playerName,
+      score: score,
+      fishCount: Number(row[3]) || 0,
+      totalWeightLbs: Number(row[4]) || 0,
+      bestCatchName: String(row[5]),
+      bestCatchWeightLbs: Number(row[6]) || 0,
+      bestRarity: String(row[7] || 'Common'),
+      playedAt: toIsoDate_(row[8]),
+      source: 'sheet',
+      _timeMs: timeMs
+    };
+
+    var existing = bestByKey[groupKey];
+    if (
+      !existing ||
+      candidate.score > existing.score ||
+      (candidate.score === existing.score && candidate._timeMs > existing._timeMs)
+    ) {
+      bestByKey[groupKey] = candidate;
+    }
+  }
+
+  var entries = [];
+  for (var k in bestByKey) {
+    if (Object.prototype.hasOwnProperty.call(bestByKey, k)) {
+      var item = bestByKey[k];
+      delete item._timeMs;
+      entries.push(item);
+    }
+  }
+
+  entries.sort(function (a, b) {
+    if (b.score !== a.score) return b.score - a.score;
+    return toTimeMs_(b.playedAt) - toTimeMs_(a.playedAt);
+  });
+
+  return entries;
 }
 
+/**
+ * Groups rowboat runs by normalized email address (keeping each person's single
+ * highest Personal Best run) and strips email addresses before returning display rows.
+ */
 function getRowboatLeaderboard() {
   var sheets = ensureSheets_();
   var rb = sheets.rb;
   var lastRow = rb.getLastRow();
   if (lastRow < 2) return [];
 
-  var values = rb.getRange(2, 1, lastRow - 1, 5).getValues();
-  var entries = values
-    .filter(function (row) { return row[1]; })
-    .map(function (row) {
-      return {
-        id: String(row[0]),
-        playerName: String(row[1]),
-        score: Number(row[2]) || 0,
-        crossings: Number(row[3]) || 0,
-        playedAt: toIsoDate_(row[4]),
-        source: 'sheet'
-      };
-    });
+  var values = rb.getRange(2, 1, lastRow - 1, 6).getValues();
+  var bestByKey = {};
 
-  entries.sort(function (a, b) { return b.score - a.score; });
-  return entries.slice(0, 25);
+  for (var i = 0; i < values.length; i++) {
+    var row = values[i];
+    if (!row[1]) continue;
+
+    var playerName = String(row[1]).trim();
+    var normEmail = normalizeEmail_(row[5]);
+    var groupKey = normEmail
+      ? 'e:' + normEmail
+      : 'n:' + (playerName.toLowerCase() || String(row[0] || i));
+
+    var score = Number(row[2]) || 0;
+    var timeMs = toTimeMs_(row[4]);
+    var candidate = {
+      id: String(row[0]),
+      playerName: playerName,
+      score: score,
+      crossings: Number(row[3]) || 0,
+      playedAt: toIsoDate_(row[4]),
+      source: 'sheet',
+      _timeMs: timeMs
+    };
+
+    var existing = bestByKey[groupKey];
+    if (
+      !existing ||
+      candidate.score > existing.score ||
+      (candidate.score === existing.score && candidate._timeMs > existing._timeMs)
+    ) {
+      bestByKey[groupKey] = candidate;
+    }
+  }
+
+  var entries = [];
+  for (var k in bestByKey) {
+    if (Object.prototype.hasOwnProperty.call(bestByKey, k)) {
+      var item = bestByKey[k];
+      delete item._timeMs;
+      entries.push(item);
+    }
+  }
+
+  entries.sort(function (a, b) {
+    if (b.score !== a.score) return b.score - a.score;
+    return toTimeMs_(b.playedAt) - toTimeMs_(a.playedAt);
+  });
+
+  return entries;
 }
